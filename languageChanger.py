@@ -1,582 +1,257 @@
-import moviepy as mp
+"""AI Video Translator API. Run locally with: python languageChanger.py
+
+This process stays on all the time, so it only imports small libraries. The heavy
+work happens in worker.py, which jobs.py starts for each video.
+"""
 import os
-import speech_recognition as sr
-from openai import OpenAI
-from flask import Flask, request, jsonify, send_file
+import threading
+import time
+from collections import defaultdict, deque
+
+from dotenv import load_dotenv
+
+load_dotenv()   # before the other modules, which read their settings when imported
+
+from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
-from gtts import gTTS
-from pydub import AudioSegment # need to install ffmpeg for pydub to work properly, run winget install ffmpeg.playback import play
-import glob
+from werkzeug.exceptions import HTTPException
+
+import mailer
+import media
+import youtube
+from jobs import MAX_DURATION, Jobs
+from languages import LANGUAGES
+from uploads import CHUNK_SIZE, GB, UploadError, Uploads, check_name
+
+VIDEOS_PER_HOUR = int(os.getenv("VIDEOS_PER_HOUR", "10"))
+MAX_UNFINISHED = int(os.getenv("MAX_UNFINISHED_PER_USER", "2"))
+YOUTUBE_SPACE = GB      # set aside for a download, since its size isn't known yet
+ORIGINS = os.getenv("ALLOWED_ORIGINS",
+                    "https://krish544.com,https://www.krish544.com,http://localhost:5173,http://localhost:8788")
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": [
-    "https://krish544.com",
-    "http://localhost:5173",
-    "http://localhost:8788",
-]}},
-allow_headers=["Content-Type"],
-methods=["GET", "POST"])
-transcript = ""
-translated_transcript = ""
-aiComment = ""
-language = ""  # Desired language for translation
-UPLOAD_FOLDER = 'uploads'
-ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv', 'webm'}
-openrouter_key= os.getenv("OPENROUTER_API_KEY")
-language_map = {
-    'ca': 'Catalan',
-    'cs': 'Czech', 
-    'cy': 'Welsh', 
-    'da': 'Danish', 
-    'de': 'German', 
-    'el': 'Greek', 
-    'en': 'English', 
-    'es': 'Spanish', 
-    'et': 'Estonian', 
-    'eu': 'Basque', 
-    'fi': 'Finnish', 
-    'fr': 'French', 
-    'fr-CA': 'French (Canada)', 
-    'gl': 'Galician', 
-    'gu': 'Gujarati', 
-    'ha': 'Hausa',
-    'hi': 'Hindi',
-    'hr': 'Croatian',
-    'hu': 'Hungarian',
-    'id': 'Indonesian',
-    'is': 'Icelandic',
-    'it': 'Italian',
-    'iw': 'Hebrew',
-    'ja': 'Japanese',
-    'jw': 'Javanese',
-    'km': 'Khmer',
-    'kn': 'Kannada',
-    'ko': 'Korean',
-    'la': 'Latin',
-    'lt': 'Lithuanian',
-    'lv': 'Latvian',
-    'ml': 'Malayalam',
-    'mr': 'Marathi',
-    'ms': 'Malay',
-    'my': 'Myanmar (Burmese)',
-    'ne': 'Nepali',
-    'nl': 'Dutch',
-    'no': 'Norwegian',
-    'pa': 'Punjabi (Gurmukhi)',
-    'pl': 'Polish',
-    'pt': 'Portuguese (Brazil)',
-    'pt-PT': 'Portuguese (Portugal)',
-    'ro': 'Romanian',
-    'ru': 'Russian',
-    'si': 'Sinhala',
-    'sk': 'Slovak',
-    'sq': 'Albanian',
-    'sr': 'Serbian',
-    'su': 'Sundanese',
-    'sv': 'Swedish',
-    'sw': 'Swahili',
-    'ta': 'Tamil',
-    'te': 'Telugu',
-    'th': 'Thai',
-    'tl': 'Filipino',
-    'tr': 'Turkish',
-    'uk': 'Ukrainian',
-    'ur': 'Urdu',
-    'vi': 'Vietnamese',
-    'yue': 'Cantonese',
-    'zh-CN': 'Chinese (Simplified)',
-    'zh-TW': 'Chinese (Mandarin/Taiwan)',
-    'zh': 'Chinese (Mandarin)'
-}
-# Reverse map (value → key)
-reverse_language_map = {v.lower(): k for k, v in language_map.items()}
-if not os.path.exists(UPLOAD_FOLDER):
-    os.makedirs(UPLOAD_FOLDER)
+app.config["MAX_CONTENT_LENGTH"] = CHUNK_SIZE + 1024 * 1024
+CORS(app, resources={r"/*": {"origins": ORIGINS.split(",")}}, allow_headers=["Content-Type"],
+     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"], max_age=3600)
+
+uploads = Uploads()
+jobs = Jobs(uploads)
 
 
-def extract_audio(video_path, target_language, audio_path="temp_audio.wav"):
-    global transcript
-    global translated_transcript
-    global aiComment
-    translated_transcript = ""
-    transcript = ""
-    aiComment = ""
-    video = mp.VideoFileClip(video_path)
-    video.audio.write_audiofile(audio_path)
+# ---------- limits ----------
 
-    r = sr.Recognizer()
-    with sr.AudioFile("temp_audio.wav") as source:
-        totalDuration = int(source.DURATION)
-        chunkDuration = 30 # change this to change how long it listens before transcribing (less is recommended) the shorter it is the longer the rating will take
-        # print(f"Audio duration: {totalDuration:.2f} sec")
-        for i in range(0, totalDuration, chunkDuration):
-            # print(f"Transcribing chunk {i}–{i+chunkDuration} seconds...")
-            try:
-                audio = r.record(source,duration=chunkDuration)
-                text = r.recognize_google(audio)
-                transcript += text
-                segment = get_translation(text, target_language)
-                translated_transcript += segment + " time stamp: " + str(i) + " to " + str(min(i+chunkDuration, totalDuration)) + "\n"
-                with open("transcription.txt", "w") as f:
-                    f.write(transcript)
-                with open("translated_transcription.txt", "w", encoding="utf-8") as f:
-                    f.write(translated_transcript)
-            except sr.UnknownValueError:
-                print("Could not understand audio")
+recent = defaultdict(deque)     # ip -> times of its videos in the last hour
+limit_lock = threading.Lock()
 
-            except sr.RequestError as e:
-                print("Could not request results from Google Speech Recognition service; {0}".format(e))
-        video.audio.close()
-        video.close()
-        return transcript, translated_transcript
 
-# cheap function that translates all at once, but worse unused in this version
-def get_translation():
-    if(not transcript):
-       return -1
-    client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key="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", #feel free to use this key, it has a dollar limit on it doesn't matter if you use it
-    )
-    completion = client.chat.completions.create(
-        model="deepseek/deepseek-chat-v3.1:free",
-        messages=
-        [
-          {
-            "role": "user",
-            "content": ("Hello your job is to translate this transcript to " + language + "Transcript:" + transcript)
-            }
-        ]
-    )
+def client_ip():
+    # Railway's proxy sets X-Real-IP, so the socket address would be the proxy's.
+    return request.headers.get("X-Real-IP") or request.remote_addr or "unknown"
 
+
+def check_limits(ip):
+    """Count one new video against this visitor, or raise if they've had enough."""
+    with limit_lock:
+        times = recent[ip]
+        while times and time.time() - times[0] > 3600:
+            times.popleft()
+        if jobs.unfinished(ip) + uploads.count(ip) >= MAX_UNFINISHED:
+            raise UploadError("too_many_jobs", f"You already have {MAX_UNFINISHED} videos in progress. "
+                                               "Please wait for one to finish.", 429)
+        if len(times) >= VIDEOS_PER_HOUR:
+            minutes = int((3600 - (time.time() - times[0])) // 60) + 1
+            raise UploadError("rate_limited", f"You've reached the limit of {VIDEOS_PER_HOUR} videos an hour. "
+                                              f"Try again in {minutes} minutes.", 429)
+        times.append(time.time())
+
+
+# ---------- errors: always JSON, always a plain message ----------
+
+def failure(code, message, status):
+    return jsonify({"success": False, "code": code, "error": message}), status
+
+
+@app.errorhandler(UploadError)
+def on_upload_error(e):
+    return failure(e.code, str(e), e.status)
+
+
+@app.errorhandler(media.MediaError)
+def on_media_error(e):
+    return failure("bad_video", str(e), 400)
+
+
+@app.errorhandler(HTTPException)
+def on_http_error(e):
+    messages = {404: "That address doesn't exist.", 405: "That isn't allowed here.",
+                413: "That's too big to send in one request. Use a chunked upload."}
+    return failure(f"http_{e.code}", messages.get(e.code, "The request couldn't be understood."), e.code)
+
+
+@app.errorhandler(Exception)
+def on_unexpected_error(e):
+    app.logger.exception("Unexpected error")
+    return failure("server_error", "Something went wrong on our side. Please try again.", 500)
+
+
+# ---------- uploads ----------
+
+def body():
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def check_language(language):
+    if not isinstance(language, str) or language not in LANGUAGES:
+        raise UploadError("bad_language", "Please choose a language from the list.")
+    return language
+
+
+def submit(folder, path, language):
+    """Check a finished upload and put it in the queue."""
     try:
-        global aiComment
-        aiComment = completion.choices[0].message.content
-        print(completion.choices[0].message.content)
-    except Exception as e:
-        print("Error during AI completion:", e)
-        return -1
+        info = media.probe(path)
+        if info["duration"] > MAX_DURATION:
+            raise media.MediaError(f"That video is too long. The limit is {MAX_DURATION // 60} minutes.")
+    except Exception:
+        uploads.release(folder)
+        raise
+    return queued(jobs.add(client_ip(), language, folder, source=path, info=info))
+
+
+def queued(job_id):
+    return jsonify({"success": True, **jobs.status(job_id)})
+
+
+@app.post("/api/uploads")
+def start_upload():
+    """{filename, size} -> {upload_id, chunk_size, chunks}"""
+    ip = client_ip()
+    check_name(body().get("filename"))      # a wrong file type shouldn't use up a turn
+    check_limits(ip)
+    upload = uploads.start(body().get("filename"), body().get("size"), ip)
+    return jsonify({"success": True, "upload_id": upload["id"], "chunk_size": CHUNK_SIZE, "chunks": upload["chunks"]})
+
+
+@app.put("/api/uploads/<upload_id>/<int:index>")
+def upload_chunk(upload_id, index):
+    return jsonify({"success": True, "received": uploads.write_chunk(upload_id, index, request.stream)})
+
+
+@app.post("/api/uploads/<upload_id>/complete")
+def complete_upload(upload_id):
+    """{language} -> a job"""
+    language = check_language(body().get("language"))
+    return submit(*uploads.finish(upload_id), language)
+
+
+@app.delete("/api/uploads/<upload_id>")
+def cancel_upload(upload_id):
+    uploads.cancel(upload_id)
+    return jsonify({"success": True})
+
+
+@app.post("/api/translate")
+def translate_single_request():
+    """The whole video in one request, up to 1 GB: form fields "video" and "language" -> a job"""
+    request.max_content_length = GB
+    video = request.files.get("video")
+    if video is None or not video.filename:
+        raise UploadError("no_file", "Please choose a video file.")
+    extension = check_name(video.filename)
+    language = check_language(request.form.get("language", "English"))
+    check_limits(client_ip())
+    video.stream.seek(0, os.SEEK_END)
+    size = video.stream.tell()
+    video.stream.seek(0)
+    folder = uploads.reserve(size)
+    path = os.path.join(folder, f"source.{extension}")
     try:
-        with open("translated_transcription.txt", "w", encoding="utf-8") as f:
-            f.write(aiComment)
-    except Exception as e:
-        print("Error saving translated transcript:", e)
-    return aiComment
-
-# this is the more expensive function that translates in segments
-def get_translation(segment, target_language):
-    if(not transcript):
-       return -1
-    client = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        # temporary api key, feel free to use if it doesn't work get your own from openrouter.ai
-        api_key=openrouter_key,
-    )
-    completion = client.chat.completions.create(
-        model="openai/gpt-oss-20b:free",
-        messages=
-        [
-          {
-            "role": "user",
-            "content": ("Hello your job is to translate this transcript to " + target_language + "Don't add any extra comments or texts as this will be used for tts. Segment:" + segment)
-            }
-        ],
-        extra_body={"reasoning": {"enabled": True}}
-    )
-
-    try:
-        global aiComment
-        aiComment += completion.choices[0].message.content
-        segment = completion.choices[0].message.content
-        print(segment)
-    except Exception as e:
-        print("Error during AI completion:", e)
-        return -1
-    return segment
-@app.route('/download-transcript')
-def download_transcript():
-    transcript_path = "transcription.txt"
-    if os.path.exists(transcript_path):
-        return send_file(transcript_path, as_attachment=True)
-    else:
-        return "Transcript not found.", 404
-
-@app.route('/download-translated-transcript')
-def download_translated_transcript():
-    transcript_path = "translated_transcription.txt"
-    if os.path.exists(transcript_path):
-        return send_file(transcript_path, as_attachment=True)
-    else:
-        return "Transcript not found.", 404
-    
-@app.route("/translate", methods=["POST"])
-def translate_video(video_path, target_language):
-    global language
-    if target_language:
-        language = target_language
-    extract_audio(video_path, target_language)
-    result = f"<h2>Translation Result:</h2><p>{aiComment}</p>"
-    return result
-
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
-
-@app.route("/", methods=["GET", "POST"])
-def upload_video():
-    if request.method == "POST":
-        if 'video' not in request.files:
-            return "No file part"
-        file = request.files['video']
-        if file.filename == '':
-            return "No selected file"
-        if file and allowed_file(file.filename):
-            for f in glob.glob(os.path.join(UPLOAD_FOLDER, "*")):
-                try:
-                    os.remove(f)
-                except Exception as e:
-                    print(f"Error deleting file {f}: {e}")
-            video_path = os.path.join(UPLOAD_FOLDER, file.filename)
-            file.save(video_path)
-            # Read selected target language from the form and call translate
-            selected_language = request.form.get('language')
-            global aiComment
-            global transcript
-            global translated_transcript
-            transcript = ""
-            translated_transcript = ""
-            aiComment = ""
-            result = translate_video(video_path, selected_language)
-            return '''
-            <!doctype html>
-            <html>
-            <head>
-            <title>AI Video Translator</title>
-            <script>
-              // Hide progress message after rating is done
-              window.onload = function() {
-                document.getElementById('language').classList.add('select2');
-                $('.select2').select2({
-                    placeholder: "Choose a language",
-                    allowClear: true
-                });
-                document.getElementById('progress').style.display = 'none';
-              };
-            </script>
-            </head>
-            <body>
-            <h1>AI Video Translator</h1>
-            <p>The default language to translate to is English. The AI is not perfect and may not always provide accurate translations.</p>
-            <form method=post enctype=multipart/form-data onsubmit="document.getElementById('progress').style.display='block';">
-                            <label for="language">Choose target language:</label>
-                            <select name="language" id="language">
-                                <option value="English">English</option>
-                                <option value="Catalan">Catalan</option>
-                                <option value="Czech">Czech</option>
-                                <option value="Welsh">Welsh</option>
-                                <option value="Danish">Danish</option>
-                                <option value="German">German</option>
-                                <option value="Spanish">Spanish</option>
-                                <option value="Greek">Greek</option>
-                                <option value="Estonian">Estonian</option>
-                                <option value="Basque">Basque</option>
-                                <option value="Finnish">Finnish</option>
-                                <option value="French">French</option>
-                                <option value="Galician">Galician</option>
-                                <option value="Gujarati">Gujarati</option>
-                                <option value="Hausa">Hausa</option>
-                                <option value="Croatian">Croatian</option>
-                                <option value="Hungarian">Hungarian</option>
-                                <option value="Indonesian">Indonesian</option>
-                                <option value="Icelandic">Icelandic</option>
-                                <option value="Italian">Italian</option>
-                                <option value="Hebrew">Hebrew</option>
-                                <option value="Japanese">Japanese</option>
-                                <option value="Javanese">Javanese</option>
-                                <option value="Khmer">Khmer</option>
-                                <option value="Kannada">Kannada</option>
-                                <option value="Korean">Korean</option>
-                                <option value="Latin">Latin</option>
-                                <option value="Lithuanian">Lithuanian</option>
-                                <option value="Latvian">Latvian</option>
-                                <option value="Malayalam">Malayalam</option>
-                                <option value="Marathi">Marathi</option>
-                                <option value="Malay">Malay</option>
-                                <option value="Hindi">Hindi</option>
-                                <option value="Myanmar (Burmese)">Myanmar (Burmese)</option>
-                                <option value="Nepali">Nepali</option>
-                                <option value="Dutch">Dutch</option>
-                                <option value="Norwegian">Norwegian</option>
-                                <option value="Punjabi (Gurmukhi)">Punjabi (Gurmukhi)</option>
-                                <option value="Polish">Polish</option>
-                                <option value="Portuguese (Brazil)">Portuguese (Brazil)</option>
-                                <option value="Portuguese (Portugal)">Portuguese (Portugal)</option>
-                                <option value="Romanian">Romanian</option>
-                                <option value="Russian">Russian</option>
-                                <option value="Sinhala">Sinhala</option>
-                                <option value="Slovak">Slovak</option>
-                                <option value="Albanian">Albanian</option>
-                                <option value="Serbian">Serbian</option>
-                                <option value="Sundanese">Sundanese</option>
-                                <option value="Swedish">Swedish</option>
-                                <option value="Swahili">Swahili</option>
-                                <option value="Tamil">Tamil</option>
-                                <option value="Telugu">Telugu</option>
-                                <option value="Thai">Thai</option>
-                                <option value="Filipino">Filipino</option>
-                                <option value="Turkish">Turkish</option>
-                                <option value="Ukrainian">Ukrainian</option>
-                                <option value="Urdu">Urdu</option>
-                                <option value="Vietnamese">Vietnamese</option>
-                                <option value="Cantonese">Cantonese</option>
-                                <option value="Chinese (Simplified)">Chinese (Simplified)</option>
-                                <option value="Chinese (Mandarin/Taiwan)">Chinese (Mandarin/Taiwan)</option>
-                            </select>
-                            <br/>
-                            <input type=file name=video accept="video/*" required>
-              <input type=submit value=Upload>
-            </form>
-            <div id="progress" style="color:blue; font-weight:bold; display:none;">
-              Video Translating in Progress...
-            </div>''' + result + '''
-            <p><a href="/download-transcript" download>
-               <button type="button">Download Transcribed Transcript</button>
-            </a></p>
-            <p><a href="/download-translated-transcript" download>
-               <button type="button">Download Translated Transcript</button>
-            </a></p>
-            <p><a href="/generate-audio" download>
-               <button type="button">Download Audio</button>
-            </a></p>
-            </body>
-            </html>
-            '''
-        else:
-            return "Invalid file type. Please upload a video file."
-    return '''
-    <!doctype html>
-    <html>
-    <head>
-    <title>AI Video Translator</title>
-    <script>
-      function showProgress() {
-        document.getElementById('progress').style.display = 'block';
-        document.getElementById('language').classList.add('select2');
-            $('.select2').select2({
-                placeholder: "Choose a language",
-                allowClear: true
-            });
-      }
-    </script>
-    </head>
-    <body>
-    <h1>AI Video Translator</h1>
-    <p>The default language to translate to is English. The AI is not perfect and may not always provide accurate translations.</p>
-        <form method=post enctype=multipart/form-data onsubmit="showProgress()">
-            <label for="language">Choose target language:</label>
-            <select name="language" id="language">
-                <option value="English">English</option>
-                <option value="Catalan">Catalan</option>
-                <option value="Czech">Czech</option>
-                <option value="Welsh">Welsh</option>
-                <option value="Danish">Danish</option>
-                <option value="German">German</option>
-                <option value="Spanish">Spanish</option>
-                <option value="Greek">Greek</option>
-                <option value="Estonian">Estonian</option>
-                <option value="Basque">Basque</option>
-                <option value="Finnish">Finnish</option>
-                <option value="French">French</option>
-                <option value="Galician">Galician</option>
-                <option value="Gujarati">Gujarati</option>
-                <option value="Hausa">Hausa</option>
-                <option value="Croatian">Croatian</option>
-                <option value="Hungarian">Hungarian</option>
-                <option value="Indonesian">Indonesian</option>
-                <option value="Icelandic">Icelandic</option>
-                <option value="Italian">Italian</option>
-                <option value="Hebrew">Hebrew</option>
-                <option value="Japanese">Japanese</option>
-                <option value="Javanese">Javanese</option>
-                <option value="Khmer">Khmer</option>
-                <option value="Kannada">Kannada</option>
-                <option value="Korean">Korean</option>
-                <option value="Latin">Latin</option>
-                <option value="Lithuanian">Lithuanian</option>
-                <option value="Latvian">Latvian</option>
-                <option value="Malayalam">Malayalam</option>
-                <option value="Marathi">Marathi</option>
-                <option value="Malay">Malay</option>
-                <option value="Hindi">Hindi</option>
-                <option value="Myanmar (Burmese)">Myanmar (Burmese)</option>
-                <option value="Nepali">Nepali</option>
-                <option value="Dutch">Dutch</option>
-                <option value="Norwegian">Norwegian</option>
-                <option value="Punjabi (Gurmukhi)">Punjabi (Gurmukhi)</option>
-                <option value="Polish">Polish</option>
-                <option value="Portuguese (Brazil)">Portuguese (Brazil)</option>
-                <option value="Portuguese (Portugal)">Portuguese (Portugal)</option>
-                <option value="Romanian">Romanian</option>
-                <option value="Russian">Russian</option>
-                <option value="Sinhala">Sinhala</option>
-                <option value="Slovak">Slovak</option>
-                <option value="Albanian">Albanian</option>
-                <option value="Serbian">Serbian</option>
-                <option value="Sundanese">Sundanese</option>
-                <option value="Swedish">Swedish</option>
-                <option value="Swahili">Swahili</option>
-                <option value="Tamil">Tamil</option>
-                <option value="Telugu">Telugu</option>
-                <option value="Thai">Thai</option>
-                <option value="Filipino">Filipino</option>
-                <option value="Turkish">Turkish</option>
-                <option value="Ukrainian">Ukrainian</option>
-                <option value="Urdu">Urdu</option>
-                <option value="Vietnamese">Vietnamese</option>
-                <option value="Cantonese">Cantonese</option>
-                <option value="Chinese (Simplified)">Chinese (Simplified)</option>
-                <option value="Chinese (Mandarin/Taiwan)">Chinese (Mandarin/Taiwan)</option>
-            /select>
-            <br/>
-            <input type=file name=video accept="video/*" required>
-            <input type=submit value=Upload>
-        </form>
-    
-    <div id="progress" style="color:blue; font-weight:bold; display:none;">
-      Video Translating in Progress...
-    </div>
-    </body>
-    </html>
-    '''
-
-def generate_audio_from_transcript(output_file="output_audio.mp3"):
-    """
-    Generate an audio file from the translated transcript.
-    Each segment of the transcript is read by an AI voice and ends at the specified timestamp.
-    """
-    global language
-    global translated_transcript
-    segments = translated_transcript.split("\n")
-    audio_segments = []
-    for segment in segments:
-        if "time stamp:" in segment:
-            try:
-                text, timestamp = segment.rsplit("time stamp:", 1)
-                start, end = map(int, timestamp.split("to"))
-                lang = reverse_language_map.get(language.lower(), "en")
-                # Generate TTS audio for the text
-                tts = gTTS(text=text.strip(), lang=lang)
-                tts.save("temp_segment.mp3")
-
-                # Load the audio and adjust duration to match the timestamp
-                audio = AudioSegment.from_file("temp_segment.mp3")
-                duration = (end - start) * 1000  # Convert seconds to milliseconds
-                audio = audio[:duration]  # Trim or pad audio to match duration
-
-                audio_segments.append(audio)
-            except Exception as e:
-                print(f"Error processing segment: {segment}. Error: {e}")
-
-    # Combine all audio segments
-    if audio_segments:
-        final_audio = sum(audio_segments)
-        final_audio.export(output_file, format="mp3")
-        print(f"Audio file generated: {output_file}")
-        return output_file
-    else:
-        print("No audio segments generated.")
-        return None
-def generate_audio_from_transcript(translated, language, output_file="output_audio.mp3"):
-    """
-    Generate an audio file from the translated transcript.
-    Each segment of the transcript is read by an AI voice and ends at the specified timestamp.
-    """
-    segments = translated.split("\n")
-    audio_segments = []
-    for segment in segments:
-        if "time stamp:" in segment:
-            try:
-                text, timestamp = segment.rsplit("time stamp:", 1)
-                start, end = map(int, timestamp.split("to"))
-                lang = reverse_language_map.get(language.lower(), "en")
-                # Generate TTS audio for the text
-                tts = gTTS(text=text.strip(), lang=lang)
-                tts.save("temp_segment.mp3")
-
-                # Load the audio and adjust duration to match the timestamp
-                audio = AudioSegment.from_file("temp_segment.mp3")
-                duration = (end - start) * 1000  # Convert seconds to milliseconds
-                audio = audio[:duration]  # Trim or pad audio to match duration
-
-                audio_segments.append(audio)
-            except Exception as e:
-                print(f"Error processing segment: {segment}. Error: {e}")
-
-    # Combine all audio segments
-    if audio_segments:
-        final_audio = sum(audio_segments)
-        final_audio.export(output_file, format="mp3")
-        print(f"Audio file generated: {output_file}")
-        return output_file
-    else:
-        print("No audio segments generated.")
-        return None
-@app.route('/generate-audio', methods=['GET'])
-def generate_audio():
-    """Endpoint to generate and download the audio file."""
-    global translated_transcript
-    if not translated_transcript.strip():
-        return "Transcript is empty. Cannot generate audio.", 400
-
-    audio_file = generate_audio_from_transcript(translated=translated_transcript, language=language)
-    if audio_file:
-        return send_file(audio_file, as_attachment=True)
-    else:
-        return "Failed to generate audio file.", 500
-@app.route("/api/translate", methods=["POST"])
-def api_translate():
-    """
-    POST /api/translate
-    FormData:
-      video: file
-      language: target language (e.g. "French")
-    """
-    if "video" not in request.files:
-        return jsonify({"error": "No video file uploaded"}), 400
-
-    video = request.files["video"]
-    language = request.form.get("language", "English")
-
-    filename = os.path.join(UPLOAD_FOLDER, video.filename)
-    video.save(filename)
-
-    transcript, translated = extract_audio(filename, language)
-    return jsonify({"transcript": transcript, "translated": translated})
+        video.save(path)
+    except Exception:
+        uploads.release(folder)
+        raise
+    return submit(folder, path, language)
 
 
-@app.route("/api/audio", methods=["POST"])
-def api_audio():
-    """
-    POST /api/audio
-    JSON:
-      text: translated text
-      language: target language code
-    Returns: MP3 file
-    """
-    data = request.get_json()
-    text = data.get("text", "")
-    lang = data.get("language", "English")
-
-    if not text:
-        return jsonify({"error": "No text provided"}), 400
-
-    audio_file = generate_audio_from_transcript(text, lang)
-    return send_file(audio_file, as_attachment=True)
+@app.post("/api/translate-youtube")
+def translate_youtube():
+    """{url, language} -> a job"""
+    video_id = youtube.youtube_id(body().get("url"))
+    if video_id is None:
+        raise UploadError("bad_url", "That doesn't look like a YouTube video link.")
+    language = check_language(body().get("language"))
+    youtube.check(video_id)
+    check_limits(client_ip())
+    return queued(jobs.add(client_ip(), language, uploads.reserve(YOUTUBE_SPACE), video_id=video_id))
 
 
-@app.route("/api/status")
+# ---------- jobs ----------
+
+@app.get("/api/status/<job_id>")
+def job_status(job_id):
+    status = jobs.status(job_id)
+    if status is None:
+        raise UploadError("job_not_found", "This translation is no longer on the server. Please submit the video again.", 404)
+    return jsonify(status)
+
+
+@app.post("/api/jobs/<job_id>/email")
+def set_email(job_id):
+    """{email}. Links to the files are sent there when the job finishes."""
+    address = body().get("email")
+    if not mailer.is_set_up():
+        raise UploadError("email_off", "Email isn't set up on this server. Keep this page open instead.", 503)
+    if not mailer.valid_email(address):
+        raise UploadError("bad_email", "That doesn't look like an email address.")
+    if not jobs.set_email(job_id, address):
+        raise UploadError("job_finished", "This translation has already finished.", 409)
+    return jsonify({"success": True})
+
+
+@app.get("/api/files/<job_id>/<kind>")
+def download(job_id, kind):
+    """kind: video, audio, translated or transcript. Add ?download=1 to save it instead of playing it."""
+    job = jobs.result(job_id)
+    if job is None:
+        raise UploadError("job_not_found", "This translation is no longer on the server. Please submit the video again.", 404)
+    result, save = job["result"], "download" in request.args
+    if kind in ("transcript", "translated"):
+        return Response(result[kind], mimetype="text/plain",
+                        headers={"Content-Disposition": f"attachment; filename={kind}.txt"})
+    name = {"video": result["video"], "audio": "audio.mp3"}.get(kind)
+    if not name:
+        raise UploadError("no_file", "That file doesn't exist for this video.", 404)
+    return send_file(os.path.join(job["folder"], name), as_attachment=save, download_name=f"translated_{name}",
+                     conditional=True)      # lets players skip around without downloading everything
+
+
+@app.get("/api/status")
 def root():
     return jsonify({"status": "API running"})
 
 
+@app.get("/")
+def home():
+    return ('<!doctype html><title>AI Video Translator</title><h1>AI Video Translator</h1>'
+            '<p>This is the API. Use the translator at <a href="https://krish544.com">krish544.com</a>.</p>')
+
+
+def background():
+    """Tidy up every minute."""
+    while True:
+        time.sleep(60)
+        try:
+            uploads.cleanup()
+            jobs.cleanup()
+            with limit_lock:
+                for ip in [ip for ip, times in recent.items() if not times or time.time() - times[-1] > 3600]:
+                    del recent[ip]
+        except Exception:
+            app.logger.exception("Tidying up failed")
+
+
+threading.Thread(target=background, daemon=True).start()
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080)
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "8080")), threaded=True)

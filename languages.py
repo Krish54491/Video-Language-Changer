@@ -1,0 +1,77 @@
+"""The languages a video can be translated to: name -> (Google code, voice).
+
+A voice of None means Microsoft has no voice for it, so Google's is used.
+"""
+LANGUAGES = {
+    "Albanian": ("sq", "sq-AL-IlirNeural"),
+    "Basque": ("eu", None),
+    "Cantonese": ("yue", "zh-HK-WanLungNeural"),
+    "Catalan": ("ca", "ca-ES-EnricNeural"),
+    "Chinese (Mandarin)": ("zh-CN", "zh-CN-YunxiNeural"),
+    "Chinese (Mandarin/Taiwan)": ("zh-TW", "zh-TW-YunJheNeural"),
+    "Chinese (Simplified)": ("zh-CN", "zh-CN-YunxiNeural"),
+    "Croatian": ("hr", "hr-HR-SreckoNeural"),
+    "Czech": ("cs", "cs-CZ-AntoninNeural"),
+    "Danish": ("da", "da-DK-JeppeNeural"),
+    "Dutch": ("nl", "nl-NL-MaartenNeural"),
+    "English": ("en", "en-US-AndrewNeural"),
+    "Estonian": ("et", "et-EE-KertNeural"),
+    "Filipino": ("tl", "fil-PH-AngeloNeural"),
+    "Finnish": ("fi", "fi-FI-HarriNeural"),
+    "French": ("fr", "fr-FR-YvesNeural"),
+    "French (Canada)": ("fr-CA", "fr-CA-AntoineNeural"),
+    "Galician": ("gl", "gl-ES-RoiNeural"),
+    "German": ("de", "de-DE-ChristophNeural"),
+    "Greek": ("el", "el-GR-NestorasNeural"),
+    "Gujarati": ("gu", "gu-IN-NiranjanNeural"),
+    "Hausa": ("ha", None),
+    "Hebrew": ("iw", "he-IL-AvriNeural"),
+    "Hindi": ("hi", "hi-IN-MadhurNeural"),
+    "Hungarian": ("hu", "hu-HU-TamasNeural"),
+    "Icelandic": ("is", "is-IS-GunnarNeural"),
+    "Indonesian": ("id", "id-ID-ArdiNeural"),
+    "Italian": ("it", "it-IT-DiegoNeural"),
+    "Japanese": ("ja", "ja-JP-KeitaNeural"),
+    "Javanese": ("jw", "jv-ID-DimasNeural"),
+    "Kannada": ("kn", "kn-IN-GaganNeural"),
+    "Khmer": ("km", "km-KH-PisethNeural"),
+    "Korean": ("ko", "ko-KR-InJoonNeural"),
+    "Latin": ("la", None),
+    "Latvian": ("lv", "lv-LV-NilsNeural"),
+    "Lithuanian": ("lt", "lt-LT-LeonasNeural"),
+    "Malay": ("ms", "ms-MY-OsmanNeural"),
+    "Malayalam": ("ml", "ml-IN-MidhunNeural"),
+    "Marathi": ("mr", "mr-IN-ManoharNeural"),
+    "Myanmar (Burmese)": ("my", "my-MM-ThihaNeural"),
+    "Nepali": ("ne", "ne-NP-SagarNeural"),
+    "Norwegian": ("no", "nb-NO-FinnNeural"),
+    "Polish": ("pl", "pl-PL-MarekNeural"),
+    "Portuguese (Brazil)": ("pt", "pt-BR-AntonioNeural"),
+    "Portuguese (Portugal)": ("pt-PT", "pt-PT-DuarteNeural"),
+    "Punjabi (Gurmukhi)": ("pa", None),
+    "Romanian": ("ro", "ro-RO-EmilNeural"),
+    "Russian": ("ru", "ru-RU-DmitryNeural"),
+    "Serbian": ("sr", "sr-RS-NicholasNeural"),
+    "Sinhala": ("si", "si-LK-SameeraNeural"),
+    "Slovak": ("sk", "sk-SK-LukasNeural"),
+    "Spanish": ("es", "es-MX-JorgeNeural"),
+    "Sundanese": ("su", "su-ID-JajangNeural"),
+    "Swahili": ("sw", "sw-KE-RafikiNeural"),
+    "Swedish": ("sv", "sv-SE-MattiasNeural"),
+    "Tamil": ("ta", "ta-IN-ValluvarNeural"),
+    "Telugu": ("te", "te-IN-MohanNeural"),
+    "Thai": ("th", "th-TH-NiwatNeural"),
+    "Turkish": ("tr", "tr-TR-AhmetNeural"),
+    "Ukrainian": ("uk", "uk-UA-OstapNeural"),
+    "Urdu": ("ur", "ur-PK-AsadNeural"),
+    "Vietnamese": ("vi", "vi-VN-NamMinhNeural"),
+    "Welsh": ("cy", "cy-GB-AledNeural"),
+}
+# Whisper and Google don't agree on these.
+WHISPER_CODES = {"iw": "he", "zh-CN": "zh", "zh-TW": "zh"}
+
+
+def is_spoken_in(name, heard):
+    """True if the language Whisper heard is already this one. It says "fr" here and "French" on Groq."""
+    code = LANGUAGES[name][0]
+    return heard.lower() in (WHISPER_CODES.get(code, code), name.split(" (")[0].lower())

@@ -1,0 +1,5 @@
+test videos/*
+.env
+.claude/**
+__pycache__/
+uploads/
